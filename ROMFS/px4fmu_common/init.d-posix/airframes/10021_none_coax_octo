@@ -1,0 +1,137 @@
+#!/bin/sh
+#
+# @name Coaxial Octorotor SITL (sim-pegasus, sakura_assets)
+#
+# @type Octorotor Coax
+#
+# Copy of 10020_none_custom_drone's approach, extended to 8 independently
+# driven motors (4 arms x upper+lower coaxial pair) - see that file's
+# history/comments for the general derivation method; only what's specific
+# to the coax-octo is repeated here:
+#   - PX/PY/PZ: read DIRECTLY off sakura_assets/USD/full_assembled.usd's
+#     actual rotor0..7 xformOp:translate values, same FLU(USD)->FRD(PX4)
+#     conversion as the quad (PY negated, PZ negated - USD/FLU is Z-up
+#     positive, PX4/FRD is Z-down positive). rotor0-3 = upper props (front-
+#     right, back-left, front-left, back-right, matching the quad's own
+#     ordering), rotor4-7 = lower props, each directly below its upper
+#     counterpart on the SAME arm (same PX/PY as rotor{i-4}, only PZ
+#     differs) - confirmed directly from the USD, not re-derived.
+#   - KM: sign alternates by arm the same way the quad's does (yaw
+#     cancellation across arms at hover), AND flips within each arm's own
+#     pair (rotor{i+4} always opposite rotor{i} - real coaxial counter-
+#     rotation, confirmed via CUSTOM_DRONE_ROT_DIR=[-1,-1,1,1,1,1,-1,-1] in
+#     run_sim.py). Magnitude is 1% of each rotor's own CT (0.01) - the SAME
+#     conservative ratio that worked for the quad, paired with real yaw
+#     angular damping (CUSTOM_DRONE_YAW_ANGULAR_DAMPING in run_sim.py)
+#     applied from the START this time, not discovered after the fact.
+#   - CT: upper motors 18.835N (1920gf measured, same motor spec as the
+#     quad), lower motors 15.068N (1536gf = 80% of upper - real coaxial
+#     efficiency loss from operating in the upper prop's downwash, per
+#     real bench data, not a placeholder).
+#   - MPC_THR_HOVER: 0.704 - derived assuming PX4 commands equal throttle
+#     to all 8 motors for pure hover: weight = (6.777kg body + 8x0.0094kg
+#     rotors) * 9.81 = 67.22N, so u_hover = sqrt(67.22 / (4*18.835 +
+#     4*15.068)) = sqrt(67.22/135.61) = 0.704. This is a simplifying
+#     approximation (real hover throttle split between upper/lower motors
+#     individually isn't necessarily equal) - PX4's own adaptive Hover
+#     Thrust Estimator (MPC_USE_HTE) will refine this in flight regardless.
+#
+# Setting these via param set-default here (rather than editing them live
+# in QGC each session) makes them durable across PX4 SITL restarts - QGC's
+# live edits were getting silently wiped on every fresh `make px4_sitl`
+# launch, since SITL starts with clean parameter storage each time.
+#
+# Usage: make px4_sitl none_coax_octo
+#
+
+. ${R}etc/init.d/rc.mc_defaults
+
+
+param set-default CA_AIRFRAME 0
+
+param set-default CA_ROTOR_COUNT 8
+
+param set-default CA_ROTOR0_PX 0.229909
+param set-default CA_ROTOR0_PY 0.229910
+param set-default CA_ROTOR0_PZ -0.378860
+param set-default CA_ROTOR0_KM -0.01
+param set-default CA_ROTOR0_CT 18.835
+
+param set-default CA_ROTOR1_PX -0.229910
+param set-default CA_ROTOR1_PY -0.229910
+param set-default CA_ROTOR1_PZ -0.378860
+param set-default CA_ROTOR1_KM -0.01
+param set-default CA_ROTOR1_CT 18.835
+
+param set-default CA_ROTOR2_PX 0.229909
+param set-default CA_ROTOR2_PY -0.229909
+param set-default CA_ROTOR2_PZ -0.378860
+param set-default CA_ROTOR2_KM 0.01
+param set-default CA_ROTOR2_CT 18.835
+
+param set-default CA_ROTOR3_PX -0.229910
+param set-default CA_ROTOR3_PY 0.229910
+param set-default CA_ROTOR3_PZ -0.378860
+param set-default CA_ROTOR3_KM 0.01
+param set-default CA_ROTOR3_CT 18.835
+
+param set-default CA_ROTOR4_PX 0.229909
+param set-default CA_ROTOR4_PY 0.229910
+param set-default CA_ROTOR4_PZ -0.278980
+param set-default CA_ROTOR4_KM 0.01
+param set-default CA_ROTOR4_CT 15.068
+
+param set-default CA_ROTOR5_PX -0.229910
+param set-default CA_ROTOR5_PY -0.229910
+param set-default CA_ROTOR5_PZ -0.278980
+param set-default CA_ROTOR5_KM 0.01
+param set-default CA_ROTOR5_CT 15.068
+
+param set-default CA_ROTOR6_PX 0.229909
+param set-default CA_ROTOR6_PY -0.229909
+param set-default CA_ROTOR6_PZ -0.278980
+param set-default CA_ROTOR6_KM -0.01
+param set-default CA_ROTOR6_CT 15.068
+
+param set-default CA_ROTOR7_PX -0.229910
+param set-default CA_ROTOR7_PY 0.229910
+param set-default CA_ROTOR7_PZ -0.278980
+param set-default CA_ROTOR7_KM -0.01
+param set-default CA_ROTOR7_CT 15.068
+
+param set-default MPC_THR_HOVER 0.704
+
+# MC_ROLLRATE/PITCHRATE_P/I/D: starting at the SAME 40%-of-default that
+# the quad needed (0.15/0.2/0.003 -> 0.06/0.08/0.0012) - this vehicle is
+# heavier and has never been live-tested, so starting conservative rather
+# than assuming default gains are safe.
+param set-default MC_ROLLRATE_P 0.06
+param set-default MC_ROLLRATE_I 0.08
+param set-default MC_ROLLRATE_D 0.0012
+param set-default MC_PITCHRATE_P 0.06
+param set-default MC_PITCHRATE_I 0.08
+param set-default MC_PITCHRATE_D 0.0012
+
+# MC_YAWRATE_P/I: same 40%-of-default value that gave the quad 43+s
+# verified-stable flight - paired with real yaw angular damping (unlike
+# the quad, which only got that fix retroactively). NOT yet live-tested
+# on this specific vehicle.
+param set-default MC_YAWRATE_P 0.08
+param set-default MC_YAWRATE_I 0.04
+param set-default MC_YAWRATE_D 0.0
+
+# MPC_TKO_RAMP_T/COM_SPOOLUP_TIME: shortened from PX4 defaults (3.0s/1.0s),
+# same as the quad - see 10020_none_custom_drone's own comment for why
+# (this turned out not to be the quad's real root cause, but shortening it
+# doesn't hurt and was never worth reverting).
+param set-default MPC_TKO_RAMP_T 0.5
+param set-default COM_SPOOLUP_TIME 0.5
+
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104
+param set-default PWM_MAIN_FUNC5 105
+param set-default PWM_MAIN_FUNC6 106
+param set-default PWM_MAIN_FUNC7 107
+param set-default PWM_MAIN_FUNC8 108

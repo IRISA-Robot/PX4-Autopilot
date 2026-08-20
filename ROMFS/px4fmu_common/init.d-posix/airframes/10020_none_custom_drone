@@ -1,0 +1,161 @@
+#!/bin/sh
+#
+# @name Custom Drone Quadrotor SITL (sim-pegasus)
+#
+# @type Quadrotor X
+#
+# Copy of 10016_none_iris with CA_ROTOR* set to match the ACTUAL simulated
+# geometry/thrust of the custom drone in sim-pegasus's run_sim.py
+# (CUSTOM_DRONE_USD_PATH), instead of the real Iris's values - see that
+# file's CUSTOM_DRONE_* comment for where these numbers come from:
+#   - PX/PY: read DIRECTLY off trial.usd's actual rotor0..3 xformOp:translate
+#     values (+-0.225410793 on both X and Y) - NOT arm_length/sqrt(2): this
+#     drone's arm_length is measured differently than the generic F450
+#     formula assumed (0.225 is already the X/Y component here, not the
+#     diagonal), confirmed by reading the real authored translate values
+#     directly rather than re-deriving from the arm_length constant.
+#     (rotor0=front-right, rotor1=back-left, rotor2=front-left, rotor3=back-right)
+#     PY is NEGATED relative to the raw USD value - the USD/Pegasus body
+#     frame is FLU (Y=left-positive, REP-103 - see e.g. CmdVelOffboardBridge's
+#     own docstring/vy_body=-twist.linear.y in run_sim.py, which does this
+#     exact same negation for velocity commands), but PX4's CA_ROTOR_PY is
+#     in PX4's native FRD body frame (Y=right-positive). Feeding PX4 the raw
+#     un-negated FLU Y value flips the sign of its roll-authority
+#     relationship - confirmed live: roll sat at a perfect 0.00deg through
+#     takeoff, then began a smooth, monotonic, ever-ACCELERATING divergence
+#     to a full flip with zero oscillation - the exact signature of positive
+#     feedback from a sign error, not a gain/tuning mismatch (which would
+#     oscillate, not diverge smoothly in one direction). X is unchanged -
+#     forward is forward in both FLU and FRD, only Y (and Z, irrelevant here
+#     - see PZ note below) flip.
+#   - KM: sign pattern kept identical to real Iris's (rotor0/1 share one
+#     sign, rotor2/3 the other) - matches CUSTOM_DRONE_ROT_DIR=[-1,-1,1,1]'s
+#     same pairing
+#   - CT: 18.835 N (2026-08-19: real bench-measured static thrust per motor,
+#     1920gf at full throttle * 9.81/1000 - REPLACES the earlier 8.845N
+#     placeholder, which was derived from a 2.2kg placeholder mass. That
+#     placeholder mass was itself wrong: real measured mass is body 4.86kg +
+#     4x 20g propellers = 4.94kg total (>2x the old placeholder). Both sides
+#     of the thrust-to-weight ratio were wrong before; both are now real.
+#   - MPC_THR_HOVER: this drone's real hover throttle fraction, recomputed
+#     from the real mass+thrust above: weight = 4.94kg * 9.81 = 48.46N,
+#     hover thrust/rotor = 48.46/4 = 12.115N, u_hover = sqrt(12.115/18.835)
+#     = 0.802 - see that param's own set-default line below for why this
+#     matters even with PX4's adaptive hover thrust estimator (MPC_USE_HTE)
+#     enabled.
+#
+# Setting these via param set-default here (rather than editing them live
+# in QGC each session) makes them durable across PX4 SITL restarts - QGC's
+# live edits were getting silently wiped on every fresh `make px4_sitl`
+# launch, since SITL starts with clean parameter storage each time.
+#
+# Usage: make px4_sitl none_custom_drone
+#
+
+. ${R}etc/init.d/rc.mc_defaults
+
+
+param set-default CA_AIRFRAME 0
+
+param set-default CA_ROTOR_COUNT 4
+param set-default CA_ROTOR0_PX 0.225410793
+param set-default CA_ROTOR0_PY 0.225410793
+param set-default CA_ROTOR0_KM -0.01
+param set-default CA_ROTOR0_CT 18.835
+param set-default CA_ROTOR1_PX -0.225410793
+param set-default CA_ROTOR1_PY -0.225410793
+param set-default CA_ROTOR1_KM -0.01
+param set-default CA_ROTOR1_CT 18.835
+param set-default CA_ROTOR2_PX 0.225410793
+param set-default CA_ROTOR2_PY -0.225410793
+param set-default CA_ROTOR2_KM 0.01
+param set-default CA_ROTOR2_CT 18.835
+param set-default CA_ROTOR3_PX -0.225410793
+param set-default CA_ROTOR3_PY 0.225410793
+param set-default CA_ROTOR3_KM 0.01
+param set-default CA_ROTOR3_CT 18.835
+# KM = 0.01 (1%), 2026-08-19: back to the same value that diverged by
+# ~t=18-24s across 7 separate PX4-side tuning attempts (rate P/I,
+# integrator limit, outer angle P - see run_sim.py's CUSTOM_DRONE_
+# ROLLING_MOMENT_COEFFICIENT comment for the full history). Retrying now
+# with a genuinely different fix: run_sim.py adds a real angular (yaw)
+# damping torque directly in the physics, independent of PX4 entirely -
+# Pegasus's model had NO rotational damping on any axis before this,
+# which is unrealistic (real drones have real aerodynamic yaw damping) and
+# may be why every PX4-side gain/tuning attempt failed the same way. MUST
+# always match run_sim.py's CUSTOM_DRONE_ROLLING_MOMENT_COEFFICIENT ratio
+# exactly. 0.0 remains the fallback with verified 43+s stable flight if
+# this doesn't pan out either.
+
+# MPC_THR_HOVER: PX4's assumed hover-throttle fraction, used by the
+# velocity/position controller (mc_pos_control) to convert a desired
+# acceleration into a thrust vector + tilt angle - default 0.5 assumes the
+# real Iris. See this file's CT comment above for the real-hardware-based
+# derivation (0.802, from real mass 4.94kg + real per-motor thrust 18.835N).
+# PX4 does have an adaptive Hover Thrust Estimator enabled by default
+# (MPC_USE_HTE=1) that adapts this over time from real thrust feedback, but
+# a crash within seconds of takeoff doesn't leave it time to converge from
+# a starting point that's far off - seeding it with the real value directly
+# removes a large chunk of the initial error the controller has to fight.
+param set-default MPC_THR_HOVER 0.802
+
+# MC_ROLLRATE/PITCHRATE_P/I/D: cut to 40% of default. Confirmed live (via
+# actuator_motors per-rotor logging) that with defaults, all 4 motors track
+# together cleanly for the first ~5 seconds of a real climb, then a roll
+# differential (one diagonal pair vs the other) begins GROWING and fully
+# saturates (one pair at 0.0, the other at 1.0) within ~0.6s - a classic
+# marginally-unstable, growing-oscillation signature, not a sign error
+# (which would show divergence from t=0) and not simple sluggishness
+# (which wouldn't grow/diverge at all). Growing oscillation means the
+# rate-loop gain is too aggressive for this simulation's actual loop
+# dynamics (most likely extra latency through the MAVLink/lockstep/OFFBOARD
+# chain vs. whatever the real Iris's default gains were tuned against) -
+# the standard fix for a phase-margin/stability problem is to REDUCE gain,
+# not increase it to compensate for this drone's different (larger)
+# inertia, which was the wrong direction to reason about this in an
+# earlier attempt. Start conservative; retune upward later once stable.
+param set-default MC_ROLLRATE_P 0.06
+param set-default MC_ROLLRATE_I 0.08
+param set-default MC_ROLLRATE_D 0.0012
+param set-default MC_PITCHRATE_P 0.06
+param set-default MC_PITCHRATE_I 0.08
+param set-default MC_PITCHRATE_D 0.0012
+
+# MC_YAWRATE_P/I = 0.08/0.04 (40% of default): this gain gave 43+s of
+# verified stable flight ONCE PAIRED WITH KM=0.0 above (zero real yaw
+# torque) - it is NOT inherently safe on its own, see CA_ROTOR_KM's
+# comment above for the full bisection history of everything tried
+# alongside this gain.
+param set-default MC_YAWRATE_P 0.08
+param set-default MC_YAWRATE_I 0.04
+param set-default MC_YAWRATE_D 0.0
+
+# MC_YR_INT_LIM: tested at 0.05 (~17% of default) as part of the yaw
+# bisection above - didn't fix the divergence, just added a new
+# common-mode thrust oscillation on top. Reverted to PX4's default here.
+param set-default MC_YR_INT_LIM 0.30
+
+# MC_YAW_P (outer yaw ANGLE loop - distinct from MC_YAWRATE_P/I above,
+# which is the RATE loop): tested at 40% of default (1.12) as part of the
+# same bisection - also didn't help, same ~t=20-24s divergence pattern.
+# Reverted to PX4's default here.
+param set-default MC_YAW_P 2.8
+
+# MPC_TKO_RAMP_T (takeoff ramp time, default 3.0s) + COM_SPOOLUP_TIME
+# (motor spoolup, default 1.0s) = 4.0s - EXACTLY matching the "motionless
+# for ~3.7-4s after Takeoff detected, then violent escape/roll divergence"
+# pattern confirmed identically across every trial regardless of every
+# other fix (geometry, CT, gains, MPC_THR_HOVER, collision shape, joint
+# localPos0) - none of those touch this ramp, which is exactly why none of
+# them changed the timing. Hypothesis: during the ramp, the outer velocity
+# controller is fighting an artificially rate-limited climb while this
+# drone's real thrust profile wants to climb faster, building integrator
+# windup that releases all at once when the ramp ends and hands off to
+# full control - shortened here to minimize that windup window.
+param set-default MPC_TKO_RAMP_T 0.5
+param set-default COM_SPOOLUP_TIME 0.5
+
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104
